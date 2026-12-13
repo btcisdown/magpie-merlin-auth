@@ -1,0 +1,19 @@
+{
+  "name": "magpie-merlin-auth",
+  "version": "0.1.0",
+  "description": "Magpie/OpenCode provider plugin for Merlin subscription accounts",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": ["index.mjs", "README.md", "test.mjs", "merlin-callback-copy.ps1"],
+  "keywords": ["magpie", "opencode", "opencode-plugin", "provider", "merlin", "auth"],
+  "license": "MIT",
+  "magpie": {
+    "name": "Merlin subscription",
+    "summary": {
+      "en": "Browser sign-in, native token refresh, and Merlin model routing",
+      "zh": "浏览器登录、原生令牌刷新和 Merlin 模型路由"
+    },
+    "icon": "https://www.getmerlin.in/favicon.ico",
+    "maxConcurrency": 1
+  }
+}
