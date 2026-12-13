@@ -2,19 +2,18 @@
 
 Magpie/OpenCode provider plugin for Merlin subscription accounts.
 
-## Install from npm
-
-```powershell
-magpie plugin add magpie-merlin-auth
-magpie plugin login merlin
-```
-
 ## Install from GitHub
 
 ```powershell
-magpie plugin add github:dqwnly/magpie-merlin-auth
+magpie plugin add github:hwishere/magpie-merlin-auth#v0.1.0
 magpie plugin login merlin
 ```
+
+The GitHub installation is the current distribution path.
+
+## npm status
+
+The package name is reserved in `package.json`, but it is not currently published to npm. `magpie plugin add magpie-merlin-auth` will return a registry 404 until an npm release is published.
 
 ## Install from a local checkout
 
