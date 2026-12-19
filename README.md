@@ -5,7 +5,7 @@ Magpie/OpenCode provider plugin for Merlin subscription accounts.
 ## Install from GitHub
 
 ```powershell
-magpie plugin add github:hwishere/magpie-merlin-auth#v0.1.0
+magpie plugin add github:hwishere/magpie-merlin-auth#v0.2.0
 magpie plugin login merlin
 ```
 
@@ -37,8 +37,12 @@ Each installation signs in to its own Merlin subscription account. No credential
 - Text chat through Merlin's authenticated `UNIFIED_CHAT` SSE endpoint.
 - Merlin model discovery and usage reporting through Magpie.
 - Firebase access-token refresh through Magpie's plugin auth lifecycle.
-- Historical tool-call and tool-result messages flattened into text context. Merlin itself remains text-only.
+- Emulated OpenAI tool calling because Merlin's unified chat interface is text-only. OpenAI `tools` are rendered into the message context, assistant `tool_calls` and `tool` results are preserved as tagged history, and tool calls emitted by the model are returned as standard OpenAI `tool_calls` (JSON and streaming) so OpenCode/Magpie can execute them locally on the PC.
 - Explicit failures for image input, unsupported content, and incomplete Merlin streams.
+
+## Tool calling
+
+The adapter instructs Merlin models to emit `<tool_call>{"name":"...","arguments":{...}}</tool_call>` blocks and converts those blocks into OpenAI `tool_calls`. Tool results come back as `<tool_response>` blocks in the next turn. No local tool is executed by the plugin itself; OpenCode/Magpie executes the returned tool call.
 
 ## Checks
 

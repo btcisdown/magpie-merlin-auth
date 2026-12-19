@@ -63,7 +63,7 @@ const modelDefs = () => Object.fromEntries(MODEL_DEFS.map(([id, name, context, o
   name,
   limit: { context, output },
   reasoning,
-  tool_call: false,
+  tool_call: true,
   modalities: { input: ["text"], output: ["text"] },
 }]))
 
@@ -71,9 +71,9 @@ const knownModel = (id) => {
   const hit = MODEL_DEFS.find(([key]) => key === id)
   if (hit) {
     const [, name, context, output, reasoning] = hit
-    return { name, limit: { context, output }, reasoning, tool_call: false, modalities: { input: ["text"], output: ["text"] } }
+    return { name, limit: { context, output }, reasoning, tool_call: true, modalities: { input: ["text"], output: ["text"] } }
   }
-  return { name: id, limit: { context: 1_000_000, output: 64_000 }, reasoning: true, tool_call: false, modalities: { input: ["text"], output: ["text"] } }
+  return { name: id, limit: { context: 1_000_000, output: 64_000 }, reasoning: true, tool_call: true, modalities: { input: ["text"], output: ["text"] } }
 }
 
 function headerVersion() { return CLIENT_VERSION }
@@ -177,27 +177,213 @@ async function statusData(auth, signal) {
   return payload?.data ?? payload
 }
 
-function transcript(messages) {
+function toolDefinitions(body) {
+  const tools = []
+  const seen = new Set()
+  const add = (fn) => {
+    if (!fn || typeof fn !== "object") return
+    const name = String(fn.name ?? "").trim()
+    if (!name || name.length > 160 || /\s/.test(name) || seen.has(name)) return
+    const description = typeof fn.description === "string" ? fn.description.slice(0, 8000) : ""
+    let parameters = fn.parameters && typeof fn.parameters === "object" ? fn.parameters : { type: "object", properties: {} }
+    try { JSON.stringify(parameters) } catch { parameters = { type: "object", properties: {} } }
+    seen.add(name)
+    tools.push({ name, description, parameters })
+  }
+  if (Array.isArray(body?.tools)) {
+    for (const tool of body.tools) {
+      if (tool?.type === "function" && tool.function) add(tool.function)
+      else if (tool?.name && (tool?.parameters || tool?.description)) add(tool)
+    }
+  }
+  if (Array.isArray(body?.functions)) for (const fn of body.functions) add(fn)
+  return tools
+}
+
+function toolOptions(body) {
+  const tools = toolDefinitions(body)
+  const allowed = new Set(tools.map((tool) => tool.name))
+  let enabled = tools.length > 0 && body?.tool_choice !== "none"
+  let mode = "auto"
+  let forced = null
+  const choice = body?.tool_choice
+  if (enabled && choice === "required") mode = "required"
+  else if (enabled && choice && typeof choice === "object") {
+    const name = String(choice?.function?.name ?? choice?.name ?? "").trim()
+    if (name && allowed.has(name)) { mode = "forced"; forced = name }
+  }
+  return { tools, allowed, enabled, mode, forced }
+}
+
+function toolInstructions(options) {
+  if (!options.enabled) return ""
+  const definitions = options.tools.map((tool) => JSON.stringify({
+    name: tool.name,
+    description: tool.description,
+    parameters: tool.parameters,
+  })).join("\n")
+  const requirement = options.mode === "required"
+    ? "You must call at least one tool in this reply."
+    : options.mode === "forced"
+      ? `You must call the tool "${options.forced}" in this reply.`
+      : "Use a tool whenever you need to inspect or change anything on the computer. If no tool is needed, reply normally without <tool_call> tags."
+  return `# Tool calling
+You can call the following local tools on the user's computer. The tools are executed by the client, not by you.
+To call one or more tools, output each call as a JSON object inside a <tool_call>...</tool_call> block, for example:
+<tool_call>{"name":"tool_name","arguments":{"key":"value"}}</tool_call>
+
+Each tool call's "name" must exactly match one of the tool names below, and "arguments" must be a JSON object matching that tool's parameters schema. Do not wrap tool calls in Markdown code fences.
+After a tool call, wait for the client's <tool_response> message with the result, then continue the task.
+Available tools:
+${definitions}
+
+${requirement}`
+}
+
+function renderToolCalls(calls) {
+  return calls.map((call) => {
+    const fn = call?.function ?? call ?? {}
+    let args = fn.arguments ?? fn.parameters ?? {}
+    if (typeof args === "string") {
+      try { args = JSON.parse(args) } catch { args = {} }
+    }
+    if (!args || typeof args !== "object" || Array.isArray(args)) args = {}
+    return `<tool_call>${JSON.stringify({ name: String(fn.name ?? "").trim(), arguments: args })}</tool_call>`
+  }).join("\n")
+}
+
+function normalizeArguments(value) {
+  let args = value
+  if (typeof args === "string") {
+    const trimmed = args.trim()
+    if (!trimmed) return {}
+    try { args = JSON.parse(trimmed) } catch { return null }
+  }
+  if (!args || typeof args !== "object" || Array.isArray(args)) return null
+  return args
+}
+
+function parseToolPayload(raw, options) {
+  let value = String(raw ?? "").trim()
+  if (!value) return []
+  const fenced = value.match(/^```(?:json|jsonc)?\s*([\s\S]*?)\s*```$/i)
+  if (fenced) value = fenced[1].trim()
+  let data
+  try { data = JSON.parse(value) } catch { return [] }
+  const items = Array.isArray(data) ? data : Array.isArray(data?.tool_calls) ? data.tool_calls : [data]
+  const calls = []
+  for (const item of items) {
+    const fn = item?.function && typeof item.function === "object" ? item.function : item
+    const name = String(fn?.name ?? item?.tool_name ?? "").trim()
+    if (!name || name.length > 160 || !options.allowed.has(name)) continue
+    if (options.mode === "forced" && options.forced && name !== options.forced) continue
+    const rawArgs = fn?.arguments ?? item?.arguments ?? item?.input ?? item?.args
+    const args = rawArgs === undefined ? {} : normalizeArguments(rawArgs)
+    if (!args) continue
+    calls.push({ name, arguments: args })
+  }
+  return calls
+}
+
+function splitToolCalls(text, options) {
+  const source = String(text ?? "")
+  if (!options?.enabled) return { content: source, toolCalls: [] }
+  const calls = []
+  const spans = []
+  const tag = /<\|?tool_call\|?>\s*([\s\S]*?)\s*<\|?\/tool_call\|?>/gi
+  let match
+  while ((match = tag.exec(source))) {
+    const parsed = parseToolPayload(match[1], options)
+    if (parsed.length) { calls.push(...parsed); spans.push([match.index, tag.lastIndex]) }
+  }
+  if (!calls.length) {
+    const fence = /```(?:json|jsonc)?\s*([\s\S]*?)```/gi
+    while ((match = fence.exec(source))) {
+      const parsed = parseToolPayload(match[1], options)
+      if (parsed.length) { calls.push(...parsed); spans.push([match.index, fence.lastIndex]) }
+    }
+  }
+  if (!calls.length) {
+    const trimmed = source.trim()
+    if (/^[\[{]/.test(trimmed) || /^```/.test(trimmed)) {
+      const parsed = parseToolPayload(trimmed, options)
+      if (parsed.length) { calls.push(...parsed); spans.push([0, source.length]) }
+    }
+  }
+  if (!calls.length) return { content: source, toolCalls: [] }
+  let content = ""
+  let cursor = 0
+  for (const [start, end] of spans.sort((a, b) => a[0] - b[0])) {
+    if (start < cursor) continue
+    content += source.slice(cursor, start)
+    cursor = end
+  }
+  content = (content + source.slice(cursor)).trim()
+  const toolCalls = calls.map((call) => ({
+    id: `call_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`,
+    type: "function",
+    function: { name: call.name, arguments: JSON.stringify(call.arguments) },
+  }))
+  return { content, toolCalls }
+}
+
+function historyCallNames(messages) {
+  const names = new Map()
+  for (const message of messages) {
+    if (!Array.isArray(message?.tool_calls)) continue
+    for (const call of message.tool_calls) {
+      if (call?.id && call?.function?.name) names.set(String(call.id), String(call.function.name))
+    }
+  }
+  return names
+}
+
+function messageText(message, allowEmpty = false) {
+  const content = message?.content
+  if (content == null) {
+    if (allowEmpty) return ""
+    throw new Error("Text message content is required")
+  }
+  if (typeof content === "string") return content
+  if (!Array.isArray(content)) throw new Error("Text message content is required")
+  return content.map((part) => {
+    if (part?.type === "text" && typeof part.text === "string") return part.text
+    if (part?.type === "image_url" || part?.type === "image" || part?.type === "input_image") throw new Error("Image input is not supported by the Merlin adapter")
+    throw new Error("Only text content is supported")
+  }).join("\n")
+}
+
+function transcript(messages, toolProtocol = "") {
   if (!Array.isArray(messages) || messages.length < 1 || messages.length > 256) throw new Error("messages must be a non-empty array")
-  let length = 0
+  const callNames = historyCallNames(messages)
+  let length = toolProtocol.length
+  if (length > 1_048_576) throw new Error("Conversation text exceeds 1 MiB")
   const parts = []
   for (const message of messages) {
     const role = message?.role
-    if (!["system", "user", "assistant", "tool"].includes(role)) throw new Error("Unsupported message role")
+    if (!["system", "developer", "user", "assistant", "tool", "function"].includes(role)) throw new Error("Unsupported message role")
+    const calls = Array.isArray(message?.tool_calls) ? message.tool_calls : []
     let text
-    if (message.tool_calls) text = `[Previous tool calls were not executed by Merlin.]\n${JSON.stringify(message.tool_calls)}`
-    else if (role === "tool") text = `[Previous tool result; Merlin cannot execute native tools.]\n${String(message.content ?? "")}`
-    else if (typeof message.content === "string") text = message.content
-    else if (Array.isArray(message.content)) {
-      text = message.content.map((part) => {
-        if (part?.type !== "text" || typeof part.text !== "string") throw new Error("Only text content is supported")
-        return part.text
-      }).join("\n")
-    } else throw new Error("Text message content is required")
+    let label = role === "developer" ? "SYSTEM" : role.toUpperCase()
+    if (role === "assistant" && calls.length) {
+      const raw = messageText(message, true)
+      const rendered = renderToolCalls(calls)
+      text = raw ? `${raw}\n${rendered}` : rendered
+    } else if (role === "tool" || role === "function") {
+      const raw = messageText(message, true)
+      const name = message?.name ?? (message?.tool_call_id ? callNames.get(String(message.tool_call_id)) : undefined)
+      const nameAttr = typeof name === "string" && name ? ` name="${name.slice(0, 160).replace(/"/g, "&quot;")}"` : ""
+      const idAttr = message?.tool_call_id ? ` call_id="${String(message.tool_call_id).slice(0, 160).replace(/"/g, "&quot;")}"` : ""
+      text = `<tool_response${nameAttr}${idAttr}>\n${raw}\n</tool_response>`
+      label = "TOOL RESULT"
+    } else {
+      text = messageText(message)
+    }
     length += text.length
     if (length > 1_048_576) throw new Error("Conversation text exceeds 1 MiB")
-    parts.push(`${role.toUpperCase()}:\n${text}`)
+    parts.push(`${label}:\n${text}`)
   }
+  if (toolProtocol) parts.push(toolProtocol)
   return parts.join("\n\n")
 }
 
@@ -206,7 +392,8 @@ function unifiedBody(body, auth) {
   if (!/^[a-z0-9][a-z0-9._:/-]{1,159}$/i.test(model)) throw new Error("A valid Merlin model is required")
   const chatId = crypto.randomUUID()
   const messages = Array.isArray(body?.messages) ? body.messages : []
-  const content = messages.length === 1 && messages[0]?.role === "user" && typeof messages[0]?.content === "string" ? messages[0].content : transcript(messages)
+  const toolProtocol = toolInstructions(toolOptions(body))
+  const content = !toolProtocol && messages.length === 1 && messages[0]?.role === "user" && typeof messages[0]?.content === "string" ? messages[0].content : transcript(messages, toolProtocol)
   return {
     mode: "UNIFIED_CHAT",
     model,
@@ -307,12 +494,28 @@ async function merlinFetch(getAuth, input, init) {
   }
   if (!done || !pieces.join("")) return new Response(JSON.stringify({ error: { message: `Merlin returned an incomplete response (done=${done}, text=${pieces.join("").length}, chunks=${pieces.length}, textEvents=${textEvents}, messageEvents=${messageEvents}, events=${[...eventNames].join("|")}, errors=${errorHints.join(" || ")})` } }), { status: 502, headers: { "content-type": "application/json" } })
   const answer = pieces.join("")
+  const parsed = splitToolCalls(answer, toolOptions(body))
   if (body.stream === false) {
-    const result = { id, object: "chat.completion", created, model, choices: [{ index: 0, message: { role: "assistant", content: answer }, finish_reason: "stop" }] }
+    const message = { role: "assistant", content: parsed.toolCalls.length ? (parsed.content || null) : answer }
+    if (parsed.toolCalls.length) message.tool_calls = parsed.toolCalls
+    const result = { id, object: "chat.completion", created, model, choices: [{ index: 0, message, finish_reason: parsed.toolCalls.length ? "tool_calls" : "stop" }] }
     if (usage) result.usage = usage
     return new Response(JSON.stringify(result), { status: 200, headers: { "content-type": "application/json" } })
   }
-  const stream = new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(openaiChunk(id, created, model, { content: answer }))); controller.enqueue(new TextEncoder().encode(openaiChunk(id, created, model, {}, "stop"))); controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n")); controller.close() } })
+  const encoder = new TextEncoder()
+  const chunks = []
+  const writeChunk = (delta, finishReason = null) => chunks.push(encoder.encode(openaiChunk(id, created, model, delta, finishReason)))
+  if (parsed.toolCalls.length) {
+    if (parsed.content) writeChunk({ role: "assistant", content: parsed.content })
+    else writeChunk({ role: "assistant" })
+    parsed.toolCalls.forEach((call, index) => writeChunk({ tool_calls: [{ index, id: call.id, type: "function", function: call.function }] }))
+    writeChunk({}, "tool_calls")
+  } else {
+    writeChunk({ role: "assistant", content: answer })
+    writeChunk({}, "stop")
+  }
+  chunks.push(encoder.encode("data: [DONE]\n\n"))
+  const stream = new ReadableStream({ start(controller) { for (const chunk of chunks) controller.enqueue(chunk); controller.close() } })
   return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" } })
 }
 
@@ -381,4 +584,4 @@ export default async function MerlinPlugin({ client, magpie } = {}) {
   }
 }
 
-export const _internal = { callbackCode, parseSseBlock, unifiedBody, modelDefs, allowedIds, unifiedEvents, textFrom, isDone, tokenUsage }
+export const _internal = { callbackCode, parseSseBlock, unifiedBody, modelDefs, allowedIds, unifiedEvents, textFrom, isDone, tokenUsage, toolOptions, toolInstructions, splitToolCalls, transcript }
